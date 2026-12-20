@@ -1,10 +1,6 @@
 {
-  "alerts": {
-    "crt.sh:down": "2026-12-20T05:04:38.836254+00:00"
-  },
+  "alerts": {},
   "ct_last_id": 29783580056,
-  "fail_streaks": {
-    "crt.sh": 9
-  },
+  "fail_streaks": {},
   "last_heartbeat": "2026-12-17T08:59:25.766519+00:00"
 }
