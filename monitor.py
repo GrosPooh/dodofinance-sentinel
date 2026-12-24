@@ -13,8 +13,10 @@ Tourne dans GitHub Actions (repo public dédié, schedule */5 min). Vérifie :
      la délégation, insensible à un cache empoisonné).
   3. Délégation NS au registre .io en direct.
   4. RDAP : registrar, verrou transfert, NS côté registre, DNSSEC signé.
-  5. crt.sh : tout nouveau certificat → INFO si émetteur/SAN attendus
-     (renouvellement LE normal), CRITICAL sinon.
+  5. Journaux publics des certificats (crt.sh, Cert Spotter en secours quand
+     crt.sh échoue) : tout nouveau certificat → INFO si émetteur/SAN attendus
+     (renouvellement LE normal), CRITICAL sinon. Journaux illisibles par les
+     deux sources depuis ct.down_alert_hours (24 h) → WARNING.
   5 bis. Certificat réellement SERVI (TLS direct sur chaque nom attendu) :
      invalide ou expirant sous N jours → CRITICAL. Remplace l'ancien contrôle
      « renouvellement en retard » calculé depuis crt.sh, qui avait deux
@@ -83,6 +85,25 @@ def norm(value: str) -> str:
 
 def norm_set(values) -> set[str]:
     return {norm(v) for v in values}
+
+
+CT_DOWN_ALERT_HOURS_DEFAULT = 24   # journaux illisibles par les deux sources
+CT_NOTIFIED_KEEP_DAYS = 120        # durée de mémoire des certificats déjà signalés
+CERTSPOTTER_MAX_PAGES = 3          # quota sans clé : 10 requêtes par heure
+
+
+def ct_fingerprint(names: set[str], not_before: str) -> str:
+    """Empreinte d'un certificat commune à crt.sh et Cert Spotter : début de
+    validité à la seconde + noms. crt.sh rend « 2026-11-18T15:07:51 »,
+    Cert Spotter « 2026-11-18T15:07:51Z » : les 19 premiers caractères
+    coïncident. Le précertificat et le certificat ont la même empreinte."""
+    return f"{str(not_before)[:19]}|{','.join(sorted(names))}"
+
+
+def prune_notified(notified: dict) -> None:
+    limit = now_utc() - dt.timedelta(days=CT_NOTIFIED_KEEP_DAYS)
+    for fp in [k for k, v in notified.items() if dt.datetime.fromisoformat(v) < limit]:
+        del notified[fp]
 
 
 class Vantage:
@@ -219,8 +240,9 @@ class Sentinel:
     # ----------------------------------------------------------------- RDAP
 
     def _flaky_source_failed(self, source: str, error: str, threshold: int = 6):
-        """Source externe flaky (RDAP, crt.sh) : WARNING seulement après
-        `threshold` échecs CONSÉCUTIFS (~30 min à la cadence 5 min)."""
+        """Source externe flaky (RDAP) : WARNING seulement après `threshold`
+        échecs CONSÉCUTIFS. Les journaux de certificats ont leur propre règle,
+        en durée (cf. _ct_readable)."""
         streaks = self.state.setdefault("fail_streaks", {})
         streaks[source] = streaks.get(source, 0) + 1
         msg = f"{source} injoignable ({streaks[source]}e échec consécutif) : {error}"
@@ -288,12 +310,60 @@ class Sentinel:
 
     # ---------------------------------------------------- Certificate Transparency
 
-    def check_ct(self):
+    # Deux moteurs de recherche dans les MÊMES journaux publics de certificats :
+    # crt.sh (gratuit, sans quota, mais très souvent en 502 / 429 : ~3 passages
+    # sur 4 en échec le 2026-12-23) et Cert Spotter (SSLMate, fiable, mais 10
+    # requêtes par heure sans clé). Cert Spotter n'est interrogé que quand
+    # crt.sh échoue, pour rester sous ce quota (un passage toutes les ~8 min).
+    #
+    # Un certificat n'est signalé qu'UNE fois, quelle que soit la source qui le
+    # voit (empreinte = début de validité + noms, cf. ct_fingerprint) : sans ça,
+    # un renouvellement vu par Cert Spotter pendant une panne de crt.sh serait
+    # signalé une seconde fois au retour de crt.sh, et crt.sh signalait déjà
+    # deux fois chaque certificat (précertificat + certificat).
+    #
+    # L'avertissement « journaux illisibles » se juge en DURÉE depuis la
+    # dernière lecture réussie (ct.down_alert_hours, défaut 24 h), plus en
+    # nombre d'échecs : ce contrôle n'est pas à la minute (crt.sh indexe avec
+    # du retard, et check_served_certs lit en direct le certificat servi).
+
+    def _ct_expectations(self) -> tuple[set[str], list[str]]:
         exp = self.baseline["ct"]
+        # Noms admis dans les logs CT sans être sondés par check_served_certs
+        # (préprod : son 443 est fermé au runner, la sonder ferait une alerte
+        # « source injoignable » à chaque passage). L'émetteur reste contrôlé.
+        names = norm_set(exp["expected_names"]) | norm_set(exp.get("ct_only_names", []))
+        issuers = [i.lower() for i in exp["expected_issuers"]]
+        return names, issuers
+
+    def _ct_judge(self, key: str, names: set[str], issuer: str, not_before: str,
+                  desc: str, notify_expected: bool):
+        """Juge un certificat lu dans les journaux, une seule fois par empreinte.
+
+        Inattendu (émetteur ou nom) → CRITICAL. Attendu → INFO seulement si
+        `notify_expected` (nouvel arrivant depuis le dernier passage de la
+        source), sinon rien."""
+        expected_names, expected_issuers = self._ct_expectations()
+        issuer_ok = any(x in issuer.lower() for x in expected_issuers)
+        names_ok = names <= expected_names
+        fp = ct_fingerprint(names, not_before)
+        notified = self.state.setdefault("ct_notified", {})
+        if fp in notified:
+            return
+        if issuer_ok and names_ok:
+            if not notify_expected:
+                return
+            self.add(SEV_INFO, f"ct:renewal:{key}", f"Certificat attendu (renouvellement) — {desc}")
+        else:
+            self.add(SEV_CRITICAL, f"ct:unexpected:{key}",
+                     f"CERTIFICAT INATTENDU dans les logs CT — {desc}")
+        notified[fp] = now_utc().isoformat()
+
+    def _fetch_crtsh(self) -> tuple[dict[int, dict] | None, str | None]:
         entries: dict[int, dict] = {}
         for q in (self.domain, f"%.{self.domain}"):
             data, last_error = None, None
-            for attempt in range(2):  # crt.sh est notoirement flaky → 1 retry
+            for _attempt in range(2):  # crt.sh est notoirement flaky → 1 retry
                 try:
                     r = requests.get("https://crt.sh/",
                                      params={"q": q, "output": "json"}, timeout=30)
@@ -304,21 +374,14 @@ class Sentinel:
                     last_error = e
                     time.sleep(3)
             if data is None:
-                self._flaky_source_failed("crt.sh", f"({q}) {last_error}")
-                return  # pas de conclusion sans données complètes
+                return None, f"({q}) {last_error}"  # pas de conclusion sans données complètes
             for e in data:
                 entries[int(e["id"])] = e
-        self._flaky_source_ok("crt.sh")
+        return entries, None
 
+    def _review_crtsh(self, entries: dict[int, dict]):
         if not entries:
             return
-
-        # Noms admis dans les logs CT sans être sondés par check_served_certs
-        # (préprod : son 443 est fermé au runner, la sonder ferait une alerte
-        # « source injoignable » à chaque passage). L'émetteur reste contrôlé.
-        expected_names = norm_set(exp["expected_names"]) | norm_set(exp.get("ct_only_names", []))
-        expected_issuers = [i.lower() for i in exp["expected_issuers"]]
-
         last_id = self.state.get("ct_last_id")
         max_id = max(entries)
         if last_id is None:
@@ -327,18 +390,105 @@ class Sentinel:
         else:
             for cert_id in sorted(i for i in entries if i > last_id):
                 e = entries[cert_id]
-                names = norm_set(e.get("name_value", "").split("\n"))
-                issuer = e.get("issuer_name", "").lower()
-                issuer_ok = any(x in issuer for x in expected_issuers)
-                names_ok = names <= expected_names
+                names = norm_set(n for n in e.get("name_value", "").split("\n") if n.strip())
                 desc = (f"crt.sh #{cert_id} · SAN {sorted(names)} · émetteur {e.get('issuer_name')} "
                         f"· loggé {e.get('entry_timestamp')}")
-                if issuer_ok and names_ok:
-                    self.add(SEV_INFO, f"ct:renewal:{cert_id}", f"Certificat attendu (renouvellement) — {desc}")
-                else:
-                    self.add(SEV_CRITICAL, f"ct:unexpected:{cert_id}",
-                             f"CERTIFICAT INATTENDU dans les logs CT — {desc}")
+                self._ct_judge(str(cert_id), names, e.get("issuer_name", ""),
+                               e.get("not_before", ""), desc, notify_expected=True)
         self.state["ct_last_id"] = max_id
+
+    def _fetch_certspotter(self) -> tuple[list[dict] | None, str | None]:
+        """Certificats NON EXPIRÉS du domaine et de ses sous-domaines."""
+        issuances: list[dict] = []
+        after = None
+        for _page in range(CERTSPOTTER_MAX_PAGES):
+            params = [("domain", self.domain), ("include_subdomains", "true"),
+                      ("expand", "dns_names"), ("expand", "issuer")]
+            if after:
+                params.append(("after", after))
+            try:
+                r = requests.get("https://api.certspotter.com/v1/issuances",
+                                 params=params, timeout=30)
+                r.raise_for_status()
+                page = r.json()
+            except Exception as e:  # noqa: BLE001
+                return None, str(e)
+            if not page:
+                break
+            issuances.extend(page)
+            after = page[-1]["id"]
+            # Lien « suivant » annoncé sans résultat : inutile de consommer
+            # une requête de plus sur un quota de 10 par heure.
+            if 'results="false"' in r.headers.get("Link", ""):
+                break
+        else:
+            return None, f"plus de {CERTSPOTTER_MAX_PAGES} pages, liste incomplète"
+        return issuances, None
+
+    def _review_certspotter(self, issuances: list[dict]):
+        """Cert Spotter rend la liste COMPLÈTE des certificats valides : chacun
+        est jugé à chaque lecture (un certificat inattendu ne peut pas passer
+        inaperçu parce qu'il est arrivé pendant une panne). Les renouvellements
+        attendus ne sont signalés que s'ils sont nouveaux pour cette source."""
+        last_id = self.state.get("certspotter_last_id")
+        max_id = last_id
+        for it in issuances:
+            try:
+                num = int(it["id"])
+            except (KeyError, TypeError, ValueError):
+                num = None
+            names = norm_set(it.get("dns_names") or [])
+            issuer = (it.get("issuer") or {}).get("name", "")
+            desc = (f"Cert Spotter #{it.get('id')} · SAN {sorted(names)} · émetteur {issuer} "
+                    f"· valide du {it.get('not_before')} au {it.get('not_after')}")
+            is_new = last_id is not None and num is not None and num > last_id
+            self._ct_judge(f"cs:{it.get('id')}", names, issuer, it.get("not_before", ""),
+                           desc, notify_expected=is_new)
+            if num is not None and (max_id is None or num > max_id):
+                max_id = num
+        if last_id is None:
+            print(f"[init] Cert Spotter : {len(issuances)} certificats valides vérifiés, "
+                  "repère posé sans signaler les renouvellements")
+        if max_id is not None:
+            self.state["certspotter_last_id"] = max_id
+
+    def _ct_readable(self, ok: bool, errors: list[str]):
+        if ok:
+            self.state["ct_last_ok"] = now_utc().isoformat()
+            return
+        last = self.state.get("ct_last_ok")
+        if not last:  # premier échec connu : l'horloge démarre ici
+            last = now_utc().isoformat()
+            self.state["ct_last_ok"] = last
+        hours = (now_utc() - dt.datetime.fromisoformat(last)).total_seconds() / 3600
+        limit = self.baseline["ct"].get("down_alert_hours", CT_DOWN_ALERT_HOURS_DEFAULT)
+        msg = (f"Journaux des certificats illisibles depuis {hours:.0f} h "
+               f"(dernière lecture réussie : {last[:16]} UTC) — " + " ; ".join(errors))
+        if hours >= limit:
+            self.add(SEV_WARNING, "ct:down", msg)
+        else:
+            print(f"[transient] {msg}")
+
+    def check_ct(self):
+        # Ancien compteur d'échecs consécutifs, remplacé par ct_last_ok.
+        self.state.get("fail_streaks", {}).pop("crt.sh", None)
+        errors: list[str] = []
+        entries, err = self._fetch_crtsh()
+        if entries is not None:
+            self._review_crtsh(entries)
+            ok = True
+        else:
+            errors.append(f"crt.sh {err}")
+            issuances, err = self._fetch_certspotter()
+            if issuances is not None:
+                print(f"[note] crt.sh injoignable, lecture par Cert Spotter ({len(issuances)} certificats)")
+                self._review_certspotter(issuances)
+                ok = True
+            else:
+                errors.append(f"Cert Spotter {err}")
+                ok = False
+        self._ct_readable(ok, errors)
+        prune_notified(self.state.get("ct_notified", {}))
 
         # L'expiration n'est PLUS jugée ici (index crt.sh en retard de plusieurs
         # semaines) : cf. check_served_certs, qui lit le cert réellement servi.
