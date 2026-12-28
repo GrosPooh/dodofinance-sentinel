@@ -2,10 +2,8 @@
   "alerts": {},
   "certspotter_last_id": 18468119008,
   "ct_last_id": 29783580056,
-  "ct_last_ok": "2026-12-28T23:37:38.934249+00:00",
+  "ct_last_ok": "2026-12-28T23:46:07.315062+00:00",
   "ct_notified": {},
-  "fail_streaks": {
-    "rdap": 1
-  },
+  "fail_streaks": {},
   "last_heartbeat": "2026-12-24T09:04:44.924580+00:00"
 }
