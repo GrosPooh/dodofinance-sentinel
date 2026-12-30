@@ -1,8 +1,10 @@
 {
-  "alerts": {},
+  "alerts": {
+    "vantage-error:resolver:quad9": "2026-12-30T02:58:11.942092+00:00"
+  },
   "certspotter_last_id": 18468119008,
   "ct_last_id": 29783580056,
-  "ct_last_ok": "2026-12-30T02:38:50.138200+00:00",
+  "ct_last_ok": "2026-12-30T02:56:03.742777+00:00",
   "ct_notified": {},
   "fail_streaks": {},
   "last_heartbeat": "2026-12-24T09:04:44.924580+00:00"
